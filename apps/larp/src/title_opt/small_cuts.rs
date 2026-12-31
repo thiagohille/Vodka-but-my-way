@@ -381,7 +381,7 @@ const PLANES: usize = 0x310;
 const ANY: usize = 0x11f0;
 
 #[target_feature(enable = "avx2")]
-unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
+unsafe extern "win64" fn counters_down_avx2(graph: *mut u8, row: i16) {
     use std::arch::x86_64::*;
     // SAFETY: the title's graph and its table of rows, as its code reads them.
     unsafe {
@@ -409,6 +409,80 @@ unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
             _mm256_storeu_si256(graph.add(ANY + at).cast(), any);
         }
         graph.add(0x1850).write(1);
+    }
+}
+
+/// The same count, 64 bytes at a time where the processor has AVX-512.
+/// The operations are per bit, so the result is the title's own to the bit whatever the width:
+/// a bit stays exactly where the ones below it borrow nothing. ROW is 544 bytes: eight 64-byte
+/// pieces and one 32-byte piece over the AVX2 code above, which is also the fallback whole.
+#[target_feature(enable = "avx512f,avx2")]
+unsafe extern "win64" fn counters_down_avx512(graph: *mut u8, row: i16) {
+    use std::arch::x86_64::*;
+    // SAFETY: the title's graph and its table of rows, as its code reads them; the processor was
+    // asked for AVX-512 (and the operating system for its registers) before this is called.
+    unsafe {
+        let rows = graph.add(0x1aa0).cast::<*const u8>().read();
+        let row = rows.add(i32::from(row) as u32 as usize * ROW);
+        for at in (0..ROW - 32).step_by(64) {
+            let less = _mm512_loadu_si512(row.add(at).cast::<__m512i>());
+            let plane = |n: usize| graph.add(PLANES + n * ROW + at).cast::<__m512i>();
+            let mut any = _mm512_setzero_si512();
+            if _mm512_cmpeq_epi64_mask(less, _mm512_setzero_si512()) == 0xff {
+                for n in 0..7 {
+                    any = _mm512_or_si512(any, _mm512_loadu_si512(plane(n)));
+                }
+            } else {
+                // Down by one is up by all ones: a bit stays only where the ones below it borrow nothing.
+                let mut borrow = less;
+                for n in 0..7 {
+                    let was = _mm512_loadu_si512(plane(n));
+                    let now = _mm512_xor_si512(was, borrow);
+                    borrow = _mm512_andnot_si512(was, borrow);
+                    _mm512_storeu_si512(plane(n), now);
+                    any = _mm512_or_si512(any, now);
+                }
+            }
+            _mm512_storeu_si512(graph.add(ANY + at).cast::<__m512i>(), any);
+        }
+        // The last 32 bytes, as in the AVX2 version.
+        let at = ROW - 32;
+        let less = _mm256_loadu_si256(row.add(at).cast());
+        let plane = |n: usize| graph.add(PLANES + n * ROW + at).cast::<__m256i>();
+        let mut any = _mm256_setzero_si256();
+        if _mm256_testz_si256(less, less) != 0 {
+            for n in 0..7 {
+                any = _mm256_or_si256(any, _mm256_loadu_si256(plane(n)));
+            }
+        } else {
+            let mut borrow = less;
+            for n in 0..7 {
+                let was = _mm256_loadu_si256(plane(n));
+                let now = _mm256_xor_si256(was, borrow);
+                borrow = _mm256_andnot_si256(was, borrow);
+                _mm256_storeu_si256(plane(n), now);
+                any = _mm256_or_si256(any, now);
+            }
+        }
+        _mm256_storeu_si256(graph.add(ANY + at).cast(), any);
+        graph.add(0x1850).write(1);
+    }
+}
+
+/// Which of the two the processor has. Asked once, as in `safecopy`: the detection also asks the
+/// operating system whether the wide registers are usable, which a feature bit alone does not say.
+unsafe extern "win64" fn counters_down(graph: *mut u8, row: i16) {
+    use std::sync::OnceLock;
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    let wide = *WIDE.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"));
+    // SAFETY: the AVX2 form is called only where the install gate found AVX2 and FMA, the wide
+    // form only where AVX-512 was detected above; both read the title's graph as its code does.
+    unsafe {
+        if wide {
+            counters_down_avx512(graph, row)
+        } else {
+            counters_down_avx2(graph, row)
+        }
     }
 }
 
@@ -2627,7 +2701,12 @@ larp_test_walk:
             let mut graph = vec![0u128; 0x1c0];
             graph[0x1aa] = rows.as_ptr() as u64 as u128;
             let down_was: unsafe extern "win64" fn(*mut u8, i16) = std::mem::transmute(at(0x4e53ad0));
-            for (name, f) in [("title", down_was), ("ours", std::mem::transmute::<*const (), _>(counters_down as *const ()))] {
+            let mut downs: Vec<(&str, unsafe extern "win64" fn(*mut u8, i16))> =
+                vec![("title", down_was), ("ours", counters_down), ("avx2", counters_down_avx2)];
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                downs.push(("avx512", counters_down_avx512));
+            }
+            for (name, f) in downs {
                 let t = std::time::Instant::now();
                 for i in 0..5_000_000 {
                     f(graph.as_mut_ptr().cast(), i as i16 & 7);
