@@ -649,7 +649,7 @@ struct Use {
 /// Joins to each use the later ones of the same thing, whose keys become 0.
 /// (AVX2 is there: `install`.)
 #[target_feature(enable = "avx2")]
-unsafe extern "win64" fn put_together(list: *const u8) {
+unsafe extern "win64" fn put_together_avx2(list: *const u8) {
     use std::arch::x86_64::*;
     const FEW: usize = 256;
     // SAFETY: the title's argument: how many uses at 0x24, where at 0x28.
@@ -703,6 +703,84 @@ unsafe extern "win64" fn put_together(list: *const u8) {
                 }
                 from += 4;
             }
+        }
+    }
+}
+
+/// The same joining, eight keys at a time where the processor has AVX-512. Integer equality per
+/// lane, so the joins happen in the same order and to the same fields as the AVX2 form; the keys
+/// buffer carries eight zeroes of padding for the last read, as it carried four.
+#[target_feature(enable = "avx512f,avx2")]
+unsafe extern "win64" fn put_together_avx512(list: *const u8) {
+    use std::arch::x86_64::*;
+    const FEW: usize = 256;
+    // SAFETY: the title's argument: how many uses at 0x24, where at 0x28.
+    unsafe {
+        let n = list.add(0x24).cast::<u32>().read() as usize;
+        let uses = list.add(0x28).cast::<*mut Use>().read_unaligned();
+        if n < 2 {
+            return;
+        }
+        // Eight more, for the last read of eight.
+        let mut few = std::mem::MaybeUninit::<[u64; FEW + 8]>::uninit();
+        let mut many = Vec::new();
+        let keys: *mut u64 = if n <= FEW {
+            few.as_mut_ptr().cast()
+        } else {
+            many.reserve_exact(n + 8);
+            many.as_mut_ptr()
+        };
+        for i in 0..n {
+            keys.add(i).write((*uses.add(i)).key as u64);
+        }
+        for i in n..n + 8 {
+            keys.add(i).write(0);
+        }
+        for i in 0..n - 1 {
+            let key = keys.add(i).read();
+            if key == 0 {
+                continue;
+            }
+            let wanted = _mm512_set1_epi64(key as i64);
+            let mut from = i + 1;
+            while from < n {
+                let mut same = _mm512_cmpeq_epi64_mask(_mm512_loadu_si512(keys.add(from).cast::<__m512i>()), wanted) as u32;
+                if same != 0 {
+                    if (key as *const u8).add(0x14).cast::<i16>().read() >= 0 {
+                        break;
+                    }
+                    let to = &mut *uses.add(i);
+                    while same != 0 {
+                        let j = from + same.trailing_zeros() as usize;
+                        same &= same - 1;
+                        let other = &mut *uses.add(j);
+                        to.a |= other.a;
+                        to.b |= other.b;
+                        to.c |= other.c;
+                        to.d |= other.d & 0x1f;
+                        other.key = std::ptr::null();
+                        keys.add(j).write(0);
+                    }
+                }
+                from += 8;
+            }
+        }
+    }
+}
+
+/// Which of the two the processor has. Asked once, as in `safecopy`: the detection also asks the
+/// operating system whether the wide registers are usable, which a feature bit alone does not say.
+unsafe extern "win64" fn put_together(list: *const u8) {
+    use std::sync::OnceLock;
+    static WIDE: OnceLock<bool> = OnceLock::new();
+    let wide = *WIDE.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"));
+    // SAFETY: the AVX2 form is called only where the install gate found AVX2 and FMA, the wide
+    // form only where AVX-512 was detected above; both read the title's list as its code does.
+    unsafe {
+        if wide {
+            put_together_avx512(list)
+        } else {
+            put_together_avx2(list)
         }
     }
 }
